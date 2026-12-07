@@ -14,6 +14,12 @@
   "bin": {
     "tiangong-ai": "bin/tiangong-ai.js"
   },
+  "exports": {
+    "./data": {
+      "types": "./dist/data/sdk.d.ts",
+      "import": "./dist/data/sdk.js"
+    }
+  },
   "files": [
     "bin/",
     "dist/",

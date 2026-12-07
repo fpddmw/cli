@@ -166,6 +166,16 @@ The built-in capabilities are:
   and emit closed named columns without persisting downloaded files. Their
   wide named-field JSON is preserved as Evidence; Agent context projection is
   handled by Auto Research without changing the connector result.
+- `google-patents.patents` / `download-pdf`, `fetch-details`, and `search`:
+  retrieves global Google Patents listings, full claims and specification
+  descriptions, and structurally verified `patentimages.storage.googleapis.com`
+  PDFs (`%PDF-`, `%%EOF`, `pdf-lib` page-count validation) into `--artifact-dir`
+  with a SHA-256 manifest. Runs web-first with zero required API keys using
+  local Chromium `--headless=new --dump-dom` for search and direct public HTML
+  microdata fetching (`http` mode) for details/PDF links, while optionally
+  falling back to bounded `SEARCHAPI_API_KEY` or `SERPAPI_API_KEY` gateways
+  when web access is unavailable or rate-limited. Does not circumvent anti-bot
+  challenges, run OCR on scanned PDFs, or make freedom-to-operate claims.
 - `nasa-firms.active-fire` / `fetch-area`: retrieves bounded NASA FIRMS MODIS,
   VIIRS, or Landsat active-fire point detections, optionally validates source
   availability, and exposes chunk-level partial coverage. Hotspots are thermal
@@ -214,7 +224,11 @@ reason code, and explicit resume criteria. `doctor` and `run` block locally
 without network access, and Auto Research excludes them from its executable
 projection until their production live gates qualify them again.
 
-Of the fifteen execution-enabled capabilities, twelve are keyless. NASA FIRMS requires `NASA_FIRMS_MAP_KEY`, which the
+Of the sixteen execution-enabled capabilities, thirteen work without any
+required API key (including `google-patents.patents`, which defaults to direct
+web access and optionally falls back to `SEARCHAPI_API_KEY` via
+`Authorization: Bearer` or `SERPAPI_API_KEY` via redacted `api_key` query
+parameter when configured). NASA FIRMS requires `NASA_FIRMS_MAP_KEY`, which the
 CLI injects as a protected provider path segment; OpenAQ requires
 `OPENAQ_API_KEY`, and YouTube requires `YOUTUBE_API_KEY`; the CLI injects the
 latter two as protected provider headers, with YouTube using `X-Goog-Api-Key`
@@ -231,6 +245,51 @@ out-of-band execution parameter and is excluded from the request, result, and
 receipt. Files are staged under hidden temporary names, validated before an
 atomic no-overwrite commit, and rolled back when execution or output validation
 is blocked.
+
+### TypeScript Data SDK (`@tiangong-ai/cli/data`)
+
+Programmatic callers can invoke the data runtime in-process without spawning a
+subprocess by importing `@tiangong-ai/cli/data`:
+
+```ts
+import {
+  builtInDataRegistry,
+  downloadGooglePatentPdfs,
+  downloadGooglePatentPdfsBrowser,
+  executeDataRun,
+  fetchGooglePatentDetails,
+  fetchGooglePatentDetailsBrowser,
+  lookupGooglePatentsBigQuery,
+  searchGooglePatents,
+  searchGooglePatentsBigQuery,
+  searchGooglePatentsBrowser,
+} from "@tiangong-ai/cli/data";
+```
+
+The typed Google Patents helpers (`searchGooglePatents`,
+`fetchGooglePatentDetails`, `downloadGooglePatentPdfs`,
+`searchGooglePatentsBigQuery`, `lookupGooglePatentsBigQuery`,
+`searchGooglePatentsBrowser`, `fetchGooglePatentDetailsBrowser`, and
+`downloadGooglePatentPdfsBrowser`) delegate directly to `executeDataRun` against
+`builtInDataRegistry` so CLI and SDK callers share the same schemas, redaction
+rules, receipts, and artifact transaction semantics.
+
+Optional BigQuery cost-reduction recipe: copy a filtered projection (for
+example title, abstract, CPC, assignees, and dates) into a clustered table with
+a BigQuery `SEARCH INDEX` in your own GCP project and pass its `project.dataset.table`
+via `tableId`:
+
+```sql
+CREATE TABLE `my_project.patent_cache.lca_patents`
+CLUSTER BY country_code, publication_date AS
+SELECT publication_number, family_id, country_code, kind_code, priority_date,
+       filing_date, publication_date, grant_date, title_localized,
+       abstract_localized, cpc, inventor_harmonized, assignee_harmonized
+FROM `patents-public-data.patents.publications`;
+
+CREATE SEARCH INDEX idx_lca_patents_text
+ON `my_project.patent_cache.lca_patents`(ALL COLUMNS);
+```
 
 ## KB Ingest
 
