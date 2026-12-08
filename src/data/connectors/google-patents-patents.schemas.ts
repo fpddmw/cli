@@ -506,7 +506,7 @@ export const GOOGLE_PATENTS_DOWNLOAD_OUTPUT_SCHEMA = {
     "totalBytes",
   ],
   properties: {
-    adapter: { enum: [...ADAPTER_ENUM] },
+    adapter: { enum: [...ADAPTER_ENUM, "mixed"] },
     query: {
       type: "object",
       additionalProperties: false,

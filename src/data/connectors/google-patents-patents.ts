@@ -13,7 +13,8 @@ import {
   type DataSourceObservation,
 } from "../contracts.js";
 import { canonicalJson, sha256Bytes, sha256CanonicalJson } from "../runtime/canonical-json.js";
-import { DataRuntimeError } from "../runtime/errors.js";
+import { DataRuntimeError, toDataMachineError } from "../runtime/errors.js";
+import { defaultHttpTiming, sharedRequestPacer } from "../runtime/http-timing.js";
 import { parseGooglePatentDetailHtml, parseGooglePatentsSearchDom } from "./google-patents-html.js";
 import {
   GOOGLE_PATENTS_DETAILS_INPUT_SCHEMA,
@@ -197,21 +198,19 @@ export function createGooglePatentsConnector(
   options: { renderDom?: GooglePatentsDomRenderer } = {},
 ): DataConnectorDefinition {
   const renderDom = options.renderDom ?? defaultRenderGooglePatentsDom;
-  let lastBrowserCallAt = 0;
-
-  async function paceBrowserCall(): Promise<void> {
-    const waitMs = Math.max(0, lastBrowserCallAt + 1_500 - Date.now());
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    lastBrowserCallAt = Date.now();
+  async function paceBrowserCall(timeoutMs: number): Promise<void> {
+    await sharedRequestPacer(defaultHttpTiming).wait(
+      GOOGLE_PATENTS_WEB_ENDPOINT.baseUrl,
+      GOOGLE_PATENTS_WEB_ENDPOINT.minRequestIntervalMs ?? 0,
+      timeoutMs,
+    );
   }
 
   return {
     schemaVersion: DATA_MANIFEST_SCHEMA_VERSION,
     capabilityId: "google-patents.patents",
     capabilityVersion: "1.0.0",
-    minimumCliVersion: "0.0.64",
+    minimumCliVersion: "0.0.65",
     provider: {
       providerId: "google-patents",
       name: "Google Patents",
@@ -237,7 +236,7 @@ export function createGooglePatentsConnector(
       timeoutMs: 60_000,
       maxRequestBytes: 4_096,
       maxResponseBytes: 100_000_000,
-      maxPages: 10,
+      maxPages: 15,
       maxRecords: 100,
       maxRetries: 1,
       maxRetryDelayMs: 10_000,
@@ -316,7 +315,7 @@ export function createGooglePatentsConnector(
         ],
         artifactOutput: { kind: "directory", required: true },
         limits: {
-          maxPages: 10,
+          maxPages: 15,
           maxRecords: 5,
         },
         execute: executeDownloadPdf,
@@ -450,7 +449,7 @@ export function createGooglePatentsConnector(
       maxRecords: context.limits.maxRecords,
       fetchPage: async (currentPage, currentCount) => {
         const searchUrl = buildBrowserSearchUrl(input, currentPage, pageSize);
-        await paceBrowserCall();
+        await paceBrowserCall(context.limits.timeoutMs);
         const rendered = await renderDom({
           url: searchUrl,
           timeoutMs: context.limits.timeoutMs,
@@ -757,8 +756,19 @@ export function createGooglePatentsConnector(
     const adaptersUsed = new Set<ResolvedGooglePatentsAdapter>();
     let totalBytes = 0;
     let truncated = false;
+    let stoppedError: DataRuntimeError | null = null;
+    let useApiForRemaining = false;
 
     for (const [index, norm] of normalizedIds.entries()) {
+      if (stoppedError || observations.length >= context.limits.maxPages) {
+        truncated = true;
+        missing.push({
+          patentId: norm.canonicalPatentId,
+          publicationNumber: norm.publicationNumber,
+          reasonCode: stoppedError?.code ?? "page-limit-reached",
+        });
+        continue;
+      }
       if (documents.length >= maxFiles) {
         truncated = true;
         missing.push({
@@ -769,22 +779,47 @@ export function createGooglePatentsConnector(
         continue;
       }
 
-      const resolved = await resolvePdfTarget({
-        norm,
-        index,
-        explicitApiAdapter,
-        autoApiFallback,
-        renderMode,
-        context,
-        observations,
-        warnings,
-      });
+      let resolved: Awaited<ReturnType<typeof resolvePdfTarget>>;
+      try {
+        resolved = await resolvePdfTarget({
+          norm,
+          index,
+          explicitApiAdapter: explicitApiAdapter ?? (useApiForRemaining ? autoApiFallback : null),
+          autoApiFallback,
+          renderMode,
+          context,
+          observations,
+          warnings,
+        });
+        if (resolved.webRateLimited) useApiForRemaining = true;
+      } catch (error) {
+        if (!(error instanceof DataRuntimeError) || error.code !== "rate-limited") throw error;
+        stoppedError = error;
+        truncated = true;
+        missing.push({
+          patentId: norm.canonicalPatentId,
+          publicationNumber: norm.publicationNumber,
+          reasonCode: error.code,
+        });
+        continue;
+      }
 
       if (!resolved.pdfUrl) {
+        if (resolved.reasonCode === "page-limit-reached") truncated = true;
         missing.push({
           patentId: norm.canonicalPatentId,
           publicationNumber: norm.publicationNumber,
           reasonCode: resolved.reasonCode ?? "pdf-url-unavailable",
+        });
+        continue;
+      }
+
+      if (observations.length >= context.limits.maxPages) {
+        truncated = true;
+        missing.push({
+          patentId: norm.canonicalPatentId,
+          publicationNumber: norm.publicationNumber,
+          reasonCode: "page-limit-reached",
         });
         continue;
       }
@@ -818,6 +853,10 @@ export function createGooglePatentsConnector(
           sourceId: `pdf:${norm.publicationNumber}`,
         });
       } catch (error) {
+        if (error instanceof DataRuntimeError && error.code === "rate-limited") {
+          stoppedError = error;
+          truncated = true;
+        }
         missing.push({
           patentId: norm.canonicalPatentId,
           publicationNumber: norm.publicationNumber,
@@ -858,6 +897,7 @@ export function createGooglePatentsConnector(
     }
 
     if (documents.length === 0) {
+      if (stoppedError) throw stoppedError;
       throw new DataRuntimeError(
         "provider-response-invalid",
         "No valid Google Patents PDF files could be retrieved for the requested patent IDs.",
@@ -869,11 +909,8 @@ export function createGooglePatentsConnector(
       );
     }
 
-    const effectiveAdapter: ResolvedGooglePatentsAdapter = explicitApiAdapter
-      ? explicitApiAdapter
-      : adaptersUsed.size === 1
-        ? [...adaptersUsed][0]!
-        : "web";
+    const effectiveAdapter: ResolvedGooglePatentsAdapter | "mixed" =
+      adaptersUsed.size === 1 ? [...adaptersUsed][0]! : "mixed";
 
     const manifestPayload = {
       schemaVersion: "tiangong.google-patents.documents-manifest.v1",
@@ -917,6 +954,7 @@ export function createGooglePatentsConnector(
           `Downloaded ${documents.length} PDF(s); ${missing.length} requested patent(s) could not be retrieved or verified.`,
         ],
         errors: [
+          ...(stoppedError ? [toDataMachineError(stoppedError)] : []),
           {
             code: "partial-result",
             message: "One or more requested patent PDFs were unavailable or failed verification.",
@@ -959,6 +997,7 @@ export function createGooglePatentsConnector(
     pdfUrl: string | null;
     adapterUsed: ResolvedGooglePatentsAdapter | null;
     reasonCode?: string;
+    webRateLimited?: boolean;
   }> {
     if (input.explicitApiAdapter) {
       try {
@@ -978,6 +1017,7 @@ export function createGooglePatentsConnector(
           ...(pdfUrl ? {} : { reasonCode: "pdf-url-unavailable" }),
         };
       } catch (error) {
+        if (error instanceof DataRuntimeError && error.code === "rate-limited") throw error;
         return {
           title: input.norm.publicationNumber,
           pdfUrl: null,
@@ -988,6 +1028,7 @@ export function createGooglePatentsConnector(
     }
 
     let webReasonCode = "pdf-url-unavailable";
+    let webRateLimit: DataRuntimeError | null = null;
     let webTitle = input.norm.publicationNumber;
     try {
       const fetched = await fetchPatentPageHtml({
@@ -1013,10 +1054,17 @@ export function createGooglePatentsConnector(
         throw error;
       }
       webReasonCode = error instanceof DataRuntimeError ? error.code : "provider-response-invalid";
+      if (error instanceof DataRuntimeError && error.code === "rate-limited") webRateLimit = error;
     }
 
     if (!input.autoApiFallback) {
+      if (webRateLimit) throw webRateLimit;
       return { title: webTitle, pdfUrl: null, adapterUsed: null, reasonCode: webReasonCode };
+    }
+
+    if (input.observations.length >= input.context.limits.maxPages) {
+      if (webRateLimit) throw webRateLimit;
+      return { title: webTitle, pdfUrl: null, adapterUsed: null, reasonCode: "page-limit-reached" };
     }
 
     try {
@@ -1037,8 +1085,10 @@ export function createGooglePatentsConnector(
           title: details.patent.title,
           pdfUrl: fallbackPdfUrl,
           adapterUsed: input.autoApiFallback,
+          webRateLimited: webRateLimit !== null,
         };
       }
+      if (webRateLimit) throw webRateLimit;
       return {
         title: details.patent.title,
         pdfUrl: null,
@@ -1046,6 +1096,8 @@ export function createGooglePatentsConnector(
         reasonCode: "pdf-url-unavailable",
       };
     } catch (error) {
+      if (error instanceof DataRuntimeError && error.code === "rate-limited") throw error;
+      if (webRateLimit) throw webRateLimit;
       return {
         title: webTitle,
         pdfUrl: null,
@@ -1064,7 +1116,7 @@ export function createGooglePatentsConnector(
   }): Promise<{ html: string; bytes: Uint8Array; observation: DataSourceObservation }> {
     const path = `/${input.normalizedId.canonicalPatentId}`;
     if (input.renderMode === "browser") {
-      await paceBrowserCall();
+      await paceBrowserCall(input.context.limits.timeoutMs);
       const targetUrl = new URL(path, "https://patents.google.com");
       const rendered = await renderDom({
         url: targetUrl,
