@@ -51,7 +51,7 @@ function findMatchingCloseTagEnd(
   tagName: string,
 ): number | null {
   let depth = 1;
-  const tagPattern = new RegExp(`<\\/?${tagName}\\b[^>]*>`, "gi");
+  const tagPattern = new RegExp(`<\\/?${tagName}(?=[\\s>])[^>]*>`, "gi");
   tagPattern.lastIndex = contentStart;
   let tag: RegExpExecArray | null;
   while ((tag = tagPattern.exec(html)) !== null) {
@@ -74,6 +74,23 @@ function extractBalancedElementInner(
   if (endIdx === null) return html.slice(contentStart);
   const closeLength = `</${tagName}>`.length;
   return html.slice(contentStart, Math.max(contentStart, endIdx - closeLength));
+}
+
+function extractBalancedElementInners(
+  html: string,
+  openPattern: RegExp,
+  tagName: string,
+): string[] {
+  const elements: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = openPattern.exec(html)) !== null) {
+    const contentStart = match.index + match[0].length;
+    const endIdx = findMatchingCloseTagEnd(html, contentStart, tagName);
+    if (endIdx === null) break;
+    elements.push(html.slice(contentStart, endIdx - `</${tagName}>`.length));
+    openPattern.lastIndex = endIdx;
+  }
+  return elements;
 }
 
 function extractSectionContent(html: string, itemprop: string): string {
@@ -105,6 +122,15 @@ export function parseGooglePatentsSearchDom(
   hasNextPage: boolean;
 } {
   assertNotGoogleTrafficChallenge(html);
+
+  // Unstamped Polymer templates contain both result and empty-state markup.
+  const templatePattern = /<template(?=[\s>])[^>]*>/gi;
+  let template: RegExpExecArray | null;
+  while ((template = templatePattern.exec(html)) !== null) {
+    const endIdx = findMatchingCloseTagEnd(html, template.index + template[0].length, "template");
+    html = `${html.slice(0, template.index)} ${endIdx === null ? "" : html.slice(endIdx)}`;
+    templatePattern.lastIndex = template.index;
+  }
 
   const items = [...html.matchAll(/<search-result-item\b[\s\S]*?<\/search-result-item>/gi)];
   const records: NormalizedPatentSearchRecord[] = [];
@@ -218,6 +244,25 @@ export function parseGooglePatentsSearchDom(
       if (Number.isSafeInteger(parsed)) totalResults = parsed;
     }
   }
+  const emptyMessage = /<div\b[^>]*\bid=["']noResultsMessage["'][^>]*>([\s\S]*?)<\/div>/i.exec(
+    html,
+  );
+  if (
+    totalResults === null &&
+    emptyMessage &&
+    !/\bhidden(?:\s|=|>)/i.test(emptyMessage[0].slice(0, emptyMessage[0].indexOf(">") + 1)) &&
+    stripHtmlToText(emptyMessage[1]!) === "No results found."
+  ) {
+    totalResults = 0;
+  }
+
+  if (records.length === 0 && (totalResults !== 0 || items.length > 0)) {
+    throw new DataRuntimeError(
+      "provider-response-invalid",
+      "Google Patents search did not render valid results or an explicit zero-result state.",
+      { retryable: true },
+    );
+  }
 
   const hasNextPage =
     /\bdata-proto=["']NEXT_PAGE["']/i.test(html) ||
@@ -265,17 +310,23 @@ export function parseGooglePatentDetailHtml(
   const abstract = stripHtmlToText(stripGoogleSrcText(abstractContent)) || null;
 
   const claimsContent = extractSectionContent(html, "claims");
-  const claimMatches = [...claimsContent.matchAll(/<claim\b[^>]*>([\s\S]*?)<\/claim>/gi)];
-  const divClaimMatches =
-    claimMatches.length > 0
-      ? []
-      : [
-          ...claimsContent.matchAll(
-            /<div\b[^>]*class=["'][^"']*\bclaim-text\b[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi,
-          ),
-        ];
-  const rawClaims = (claimMatches.length > 0 ? claimMatches : divClaimMatches)
-    .map((match) => stripHtmlToText(stripGoogleSrcText(match[1]!)))
+  let claimTexts = extractBalancedElementInners(claimsContent, /<claim(?=[\s>])[^>]*>/gi, "claim");
+  if (claimTexts.length === 0) {
+    claimTexts = extractBalancedElementInners(
+      claimsContent,
+      /<div\b[^>]*\bclass=["'](?:[^"']*\s)?claim(?:\s[^"']*)?["'][^>]*>/gi,
+      "div",
+    );
+  }
+  if (claimTexts.length === 0) {
+    claimTexts = extractBalancedElementInners(
+      claimsContent,
+      /<div\b[^>]*\bclass=["'](?:[^"']*\s)?claim-text(?:\s[^"']*)?["'][^>]*>/gi,
+      "div",
+    );
+  }
+  const rawClaims = claimTexts
+    .map((fragment) => stripHtmlToText(stripGoogleSrcText(fragment)))
     .filter((claim) => claim.length > 0);
   const claims =
     rawClaims.length > 0
@@ -449,10 +500,20 @@ function parseClassifications(html: string): Array<{ code: string; description: 
 
 function parseApplications(html: string) {
   const results: NormalizedPatentDetails["worldwideApplications"] = [];
-  for (const match of html.matchAll(
-    /<tr\b[^>]*\bitemprop=["'](?:application|priorityApps|family)["'][^>]*>([\s\S]*?)<\/tr>/gi,
-  )) {
-    const row = match[1]!;
+  const applicationItems = extractBalancedElementInners(
+    html,
+    /<li\b[^>]*\bitemprop=["']application["'][^>]*>/gi,
+    "li",
+  );
+  const rows =
+    applicationItems.length > 0
+      ? applicationItems
+      : extractBalancedElementInners(
+          html,
+          /<tr\b[^>]*\bitemprop=["'](?:applications?|priorityApps|family)["'][^>]*>/gi,
+          "tr",
+        );
+  for (const row of rows) {
     const applicationNumber = extractTagText(
       row,
       /\bitemprop=["']applicationNumber["'][^>]*>([\s\S]*?)<\//i,
@@ -463,7 +524,10 @@ function parseApplications(html: string) {
     results.push({
       year: filingDate ? filingDate.slice(0, 4) : null,
       applicationNumber,
-      countryCode: documentId?.replace(/^patent\//i, "").slice(0, 2) ?? null,
+      countryCode:
+        extractTagText(row, /\bitemprop=["']countryCode["'][^>]*>([\s\S]*?)<\//i) ??
+        documentId?.replace(/^patent\//i, "").slice(0, 2) ??
+        null,
       documentId,
       legalStatus: extractTagText(
         row,
