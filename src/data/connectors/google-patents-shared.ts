@@ -514,7 +514,7 @@ export async function fetchAndNormalizePatentDetails(input: {
       sanitizeGooglePatentsPageUrl(payload.patent_link) ??
       `https://patents.google.com/${input.normalizedId.canonicalPatentId}`,
     pdfUrl: sanitizeGooglePatentPdfUrl(payload.pdf),
-    figures: normalizeFigures(payload.figures),
+    figures: normalizeFigures(payload.images ?? payload.figures),
   };
 
   return { patent, observations, descriptionPartialError };
@@ -595,29 +595,20 @@ function normalizeWorldwideApplications(value: unknown) {
     documentId: string | null;
     legalStatus: string | null;
   }> = [];
-  if (Array.isArray(value)) {
-    for (const entry of value) {
-      const obj = asRecord(entry);
+  const groups = Array.isArray(value)
+    ? value
+    : Object.entries(asRecord(value) ?? {})
+        .filter(([, applications]) => Array.isArray(applications))
+        .map(([year, applications]) => ({ year, applications }));
+  for (const entry of groups) {
+    const group = asRecord(entry);
+    if (!group) continue;
+    const applications = Array.isArray(group.applications) ? group.applications : [group];
+    for (const application of applications) {
+      const obj = asRecord(application);
       if (!obj) continue;
       results.push({
-        year: asString(obj.year),
-        applicationNumber: asString(obj.application_number),
-        countryCode: asString(obj.country_code),
-        documentId: asString(obj.document_id),
-        legalStatus: asString(obj.legal_status),
-      });
-    }
-    return results;
-  }
-  const byYear = asRecord(value);
-  if (!byYear) return results;
-  for (const [year, entries] of Object.entries(byYear)) {
-    if (!Array.isArray(entries)) continue;
-    for (const entry of entries) {
-      const obj = asRecord(entry);
-      if (!obj) continue;
-      results.push({
-        year,
+        year: asString(group.year),
         applicationNumber: asString(obj.application_number),
         countryCode: asString(obj.country_code),
         documentId: asString(obj.document_id),

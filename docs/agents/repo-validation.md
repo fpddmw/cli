@@ -127,6 +127,9 @@ automatic bounded fallback to optional `SearchAPI.io` (`Authorization: Bearer`,
 `query-param`, `country`, `status`/`type`, `description_link` partial handling),
 allowlisted `patentimages.storage.googleapis.com` PDF verification (`%PDF-`,
 `%%EOF`, `pdf-lib`), transactional manifest staging, and `--live` doctor checks.
+The Google Patents regression suites cover numbered claims and family records
+from public HTML, explicit empty search results, provider-specific JSON shapes,
+request pacing, and PDF batch completion under page limits and rate limits.
 `test/data-sdk.test.ts` verifies the `@tiangong-ai/cli/data` in-process SDK.
 
 The GDELT DOC and two USBR connector suites likewise retain fixture-level
