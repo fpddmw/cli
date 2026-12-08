@@ -248,48 +248,24 @@ is blocked.
 
 ### TypeScript Data SDK (`@tiangong-ai/cli/data`)
 
-Programmatic callers can invoke the data runtime in-process without spawning a
-subprocess by importing `@tiangong-ai/cli/data`:
+Import the typed helpers to run Google Patents operations in-process. They use
+the same input schemas, receipts, credential handling, and PDF artifact
+transaction as the CLI.
 
 ```ts
-import {
-  builtInDataRegistry,
-  downloadGooglePatentPdfs,
-  downloadGooglePatentPdfsBrowser,
-  executeDataRun,
-  fetchGooglePatentDetails,
-  fetchGooglePatentDetailsBrowser,
-  lookupGooglePatentsBigQuery,
-  searchGooglePatents,
-  searchGooglePatentsBigQuery,
-  searchGooglePatentsBrowser,
-} from "@tiangong-ai/cli/data";
+import { searchGooglePatents } from "@tiangong-ai/cli/data";
+
+const result = await searchGooglePatents({
+  query: "nitrate solar salt purification",
+  provider: "web",
+});
+console.log(result.status, result.data);
 ```
 
-The typed Google Patents helpers (`searchGooglePatents`,
-`fetchGooglePatentDetails`, `downloadGooglePatentPdfs`,
-`searchGooglePatentsBigQuery`, `lookupGooglePatentsBigQuery`,
-`searchGooglePatentsBrowser`, `fetchGooglePatentDetailsBrowser`, and
-`downloadGooglePatentPdfsBrowser`) delegate directly to `executeDataRun` against
-`builtInDataRegistry` so CLI and SDK callers share the same schemas, redaction
-rules, receipts, and artifact transaction semantics.
-
-Optional BigQuery cost-reduction recipe: copy a filtered projection (for
-example title, abstract, CPC, assignees, and dates) into a clustered table with
-a BigQuery `SEARCH INDEX` in your own GCP project and pass its `project.dataset.table`
-via `tableId`:
-
-```sql
-CREATE TABLE `my_project.patent_cache.lca_patents`
-CLUSTER BY country_code, publication_date AS
-SELECT publication_number, family_id, country_code, kind_code, priority_date,
-       filing_date, publication_date, grant_date, title_localized,
-       abstract_localized, cpc, inventor_harmonized, assignee_harmonized
-FROM `patents-public-data.patents.publications`;
-
-CREATE SEARCH INDEX idx_lca_patents_text
-ON `my_project.patent_cache.lca_patents`(ALL COLUMNS);
-```
+Use `fetchGooglePatentDetails({ patentId })` for claims and descriptions, and
+`downloadGooglePatentPdfs({ patentIds }, artifactOutputDirectory)` to write
+verified PDFs to an existing directory. Both helpers are named exports from
+`@tiangong-ai/cli/data`.
 
 ## KB Ingest
 
